@@ -5,6 +5,8 @@
 
 CAN通信の物理的な切断を防止するものではなく、**異常が発生した後に既存のlaunchを停止・再起動すること**を目的としています。既存のROS 2パッケージやlaunchファイルを変更せずに使用できます。
 
+この版では、監視対象の制御モードを **`ZLAC_CONTROL_MODE=mimo_ladrc_no_breakaway_actual_current`** に固定しています。Watchdogが起動するROS 2プロセスへ環境変数を渡すので、通常起動および自動再起動時も実電流入力版MIMO-LADRCを指定します。
+
 ## 動作環境
 
 - Ubuntu 22.04
@@ -43,8 +45,11 @@ python3 ~/can_launch_watchdog.py
 監視プログラムが内部で次のコマンドを実行するため、**別のターミナルでlaunchを重複起動しないでください。**
 
 ```bash
-ros2 launch zlac_can_bringup zlac_can_bringup.launch.py
+ZLAC_CONTROL_MODE=mimo_ladrc_no_breakaway_actual_current \
+  ros2 launch zlac_can_bringup zlac_can_bringup.launch.py
 ```
+
+起動ログには `MIMO_LADRC_ESO_TPDO1_ACTUAL_CURRENT_20261125_R1` と `MIMO_LADRC_ZERO_REFERENCE_CLOSED_LOOP_20261125_R1` が表示されることを確認してください。これらはWatchdog設定とは別に、実際に読み込まれた制御プラグインの識別子です。
 
 制御ログCSVを出力しない構成では、ログ更新監視を無効化して起動してください。
 
@@ -58,12 +63,13 @@ python3 ~/can_launch_watchdog.py --log-file ""
 
 | CAN ID | 監視対象 | 再起動条件 |
 | --- | --- | --- |
-| `0x181` | 左右車輪の速度フィードバック | 最終受信から2秒以上経過 |
-| `0x381` | 左右車輪のエンコーダ位置フィードバック | 最終受信から2秒以上経過 |
+| `0x181` | TPDO0：左右車輪の速度フィードバック（8バイト） | 最終受信から2秒以上経過 |
+| `0x281` | TPDO1：左右モータの実電流フィードバック（4バイト） | 最終受信から2秒以上経過 |
+| `0x381` | TPDO2：左右車輪のエンコーダ位置フィードバック（8バイト） | 最終受信から2秒以上経過 |
 
-**両方のCAN IDの受信を確認**し、いずれかの受信が途絶えた場合に異常と判定します。対象フレームは8バイト以上のデータを持つ標準CANデータフレームです。
+**3種類すべてのCAN IDの受信を確認**し、いずれかの受信が途絶えた場合に異常と判定します。ノードIDが1以外の場合は、指定されたIDに応じてCAN IDが変わります。
 
-さらに、既定では `/tmp/ladrc_track_200hz.csv` の更新時刻を監視し、**5秒以上更新されない場合**も異常と判定します。制御ログが存在しない、または更新されない環境では `--log-file ""` を指定してください。
+さらに、既定では `/tmp/mimo_ladrc_no_breakaway_actual_current_200hz.csv` の更新時刻を監視し、**5秒以上更新されない場合**も異常と判定します。制御ログが存在しない、または更新されない環境では `--log-file ""` を指定してください。
 
 起動直後はCANフィードバックと制御ログの初回受信・更新を待つ**15秒間の起動猶予**があります。
 
@@ -90,7 +96,7 @@ python3 ~/can_launch_watchdog.py --log-file ""
 | `--launch-file` | `zlac_can_bringup.launch.py` | 起動対象のlaunchファイル |
 | `--startup-timeout` | `15.0` | 起動直後の受信・ログ更新待機時間（秒） |
 | `--feedback-timeout` | `2.0` | CANフレームの無受信判定時間（秒） |
-| `--log-file` | `/tmp/ladrc_track_200hz.csv` | 更新監視するCSVファイル（空文字列で無効） |
+| `--log-file` | `/tmp/mimo_ladrc_no_breakaway_actual_current_200hz.csv` | 更新監視するCSVファイル（空文字列で無効） |
 | `--log-timeout` | `5.0` | CSV更新停止の判定時間（秒） |
 | `--restart-delay` | `3.0` | launch終了から再起動までの待機時間（秒） |
 | `--status-interval` | `10.0` | 正常時の監視ログ出力間隔（秒） |
@@ -102,6 +108,12 @@ python3 ~/can_launch_watchdog.py \
   --feedback-timeout 3 \
   --restart-delay 5 \
   --log-file ""
+```
+
+Python標準ライブラリだけで動作するオフラインテスト（実機CANやROS 2の起動は行いません）：
+
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 すべての設定項目を確認する場合：
@@ -118,6 +130,7 @@ python3 ~/can_launch_watchdog.py --help
 
 - **本プログラムは通信切断の原因を修復しません。** CANケーブル、コネクタ、電源などの物理的な異常が継続する場合、再起動が繰り返されます。
 - 再起動中は制御処理が中断されます。**通信断時にモータが安全に停止することを本プログラム単体では保証しません。** ドライバ側の停止設定や安全回路を別途確認してください。
+- **自動再起動によって、過速度停止時の0 Aラッチが解除され得ます。Watchdogは非常停止装置ではありません。** 安全に再起動してよい状態かを確保するため、独立したハードウェア非常停止、動作範囲の隔離、再起動時の上位速度指令がゼロとなる運用などが必要です。
 - launch再起動により、ハードウェア側のエンコーダ位置やオドメトリの連続性が失われる可能性があります。
 - CSV監視を有効にする場合、対象ファイルが定期的に書き込まれている必要があります。ファイルが更新されない構成では `--log-file ""` を使用してください。
 - CANフレーム受信の有無を検知する方式であり、モータの動作状態そのものを直接判定するものではありません。
