@@ -115,16 +115,23 @@ def file_mtime_ns(path):
         return None
 
 
+def feedback_frame_lengths(node_id):
+    """Minimum frame lengths for TPDO0 velocity, TPDO1 current, TPDO2 position."""
+    return {
+        0x180 + node_id: 8,
+        0x280 + node_id: 4,
+        0x380 + node_id: 8,
+    }
+
+
+def valid_feedback_frame(can_id, dlc, min_data_lengths):
+    """Reject unrelated or truncated CAN frames without updating the watchdog."""
+    return can_id in min_data_lengths and dlc >= min_data_lengths[can_id]
+
+
 def monitor_one_launch(args):
     """Return the reason for restart, or None if the supervisor is stopping."""
-    # TPDO0: wheel velocities (2 x int32, 8 bytes)
-    # TPDO1: actual motor currents (2 x int16, 4 bytes)
-    # TPDO2: wheel encoder positions (2 x int32, 8 bytes)
-    min_data_lengths = {
-        0x180 + args.node_id: 8,
-        0x280 + args.node_id: 4,
-        0x380 + args.node_id: 8,
-    }
+    min_data_lengths = feedback_frame_lengths(args.node_id)
     can_ids = tuple(min_data_lengths)
     try:
         can_sock = open_can_socket(args.can_interface, can_ids)
@@ -170,8 +177,7 @@ def monitor_one_launch(args):
                         # TPDO1 current frames are 4 bytes; the speed and
                         # position frames are 8 bytes. Check the minimum
                         # length of EACH monitored feedback stream.
-                        if (can_id in last_seen and
-                                dlc >= min_data_lengths[can_id]):
+                        if valid_feedback_frame(can_id, dlc, min_data_lengths):
                             last_seen[can_id] = time.monotonic()
             except OSError as exc:
                 return f'CAN受信エラー: {exc}'
