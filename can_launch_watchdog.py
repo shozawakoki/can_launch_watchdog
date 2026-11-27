@@ -23,6 +23,10 @@ CAN_EFF_FLAG = 0x80000000
 CAN_RTR_FLAG = 0x40000000
 CAN_FRAME_SIZE = 16
 
+# The watchdog launches and re-launches the same experimental controller.
+CONTROL_MODE = 'mimo_ladrc_no_breakaway_actual_current'
+DEFAULT_LOG_FILE = '/tmp/mimo_ladrc_no_breakaway_actual_current_200hz.csv'
+
 STOP_REQUESTED = False
 
 
@@ -89,7 +93,7 @@ def stop_launch(process):
 
 
 def failure_reason(last_seen, launched_at, now, startup_timeout, feedback_timeout):
-    """Wait for both feedback streams on startup, then enforce a staleness timeout."""
+    """Wait for all monitored CAN feedback streams, then detect staleness."""
     missing = [can_id for can_id, last in last_seen.items() if last is None]
     if missing:
         if now - launched_at >= startup_timeout:
@@ -113,7 +117,15 @@ def file_mtime_ns(path):
 
 def monitor_one_launch(args):
     """Return the reason for restart, or None if the supervisor is stopping."""
-    can_ids = (0x180 + args.node_id, 0x380 + args.node_id)
+    # TPDO0: wheel velocities (2 x int32, 8 bytes)
+    # TPDO1: actual motor currents (2 x int16, 4 bytes)
+    # TPDO2: wheel encoder positions (2 x int32, 8 bytes)
+    min_data_lengths = {
+        0x180 + args.node_id: 8,
+        0x280 + args.node_id: 4,
+        0x380 + args.node_id: 8,
+    }
+    can_ids = tuple(min_data_lengths)
     try:
         can_sock = open_can_socket(args.can_interface, can_ids)
     except OSError as exc:
@@ -123,10 +135,15 @@ def monitor_one_launch(args):
     process = None
     try:
         command = ['ros2', 'launch', args.package, args.launch_file]
-        log('起動: ' + ' '.join(command))
+        # Override the watchdog process environment only for its launch
+        # subprocess. This is repeated on every automatic restart.
+        launch_env = os.environ.copy()
+        launch_env['ZLAC_CONTROL_MODE'] = CONTROL_MODE
+        log('起動: ZLAC_CONTROL_MODE=' + CONTROL_MODE + ' ' + ' '.join(command))
         old_log_mtime = file_mtime_ns(args.log_file) if args.log_file else None
         try:
-            process = subprocess.Popen(command, start_new_session=True)
+            process = subprocess.Popen(
+                command, env=launch_env, start_new_session=True)
         except OSError as exc:
             log(f'launch起動失敗: {exc}')
             return 'launch実行失敗'
@@ -150,8 +167,11 @@ def monitor_one_launch(args):
                     packet = can_sock.recv(CAN_FRAME_SIZE)
                     if len(packet) == CAN_FRAME_SIZE:
                         can_id, dlc = struct.unpack_from('=IB', packet)
-                        # Only both-wheel feedback frames (8 payload bytes).
-                        if can_id in last_seen and dlc >= 8:
+                        # TPDO1 current frames are 4 bytes; the speed and
+                        # position frames are 8 bytes. Check the minimum
+                        # length of EACH monitored feedback stream.
+                        if (can_id in last_seen and
+                                dlc >= min_data_lengths[can_id]):
                             last_seen[can_id] = time.monotonic()
             except OSError as exc:
                 return f'CAN受信エラー: {exc}'
@@ -202,8 +222,9 @@ def main():
                         help='Maximum seconds to wait for both feedback IDs after launch')
     parser.add_argument('--feedback-timeout', type=float, default=2.0,
                         help='Restart if either feedback stream is silent for this long')
-    parser.add_argument('--log-file', default='/tmp/ladrc_track_200hz.csv',
-                        help='LADRC runtime CSV path (empty string disables the check)')
+    parser.add_argument('--log-file', default=DEFAULT_LOG_FILE,
+                        help='Actual-current MIMO-LADRC runtime CSV path '
+                             '(empty string disables the check)')
     parser.add_argument('--log-timeout', type=float, default=5.0,
                         help='Restart if the LADRC CSV is not updated for this many seconds')
     parser.add_argument('--restart-delay', type=float, default=3.0,
@@ -220,7 +241,7 @@ def main():
 
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
-    log(f'監視開始: {args.can_interface}, node={args.node_id}, '
+    log(f'監視開始: mode={CONTROL_MODE}, {args.can_interface}, node={args.node_id}, '
         f'起動猶予={args.startup_timeout:g}s, 無受信判定={args.feedback_timeout:g}s, '
         f'ログ監視={args.log_file or "OFF"}')
 
